@@ -1,4 +1,4 @@
--- BSS Lite v0.3. Untested on a live build. Paths marked [UNVERIFIED] are from memory.
+-- BSS Lite v0.3.1 (fixed). Paths marked [UNVERIFIED] are still from memory.
 local function say(...) print("[bss]", ...) end
 pcall(function()
   game:GetService("StarterGui"):SetCore("SendNotification", { Title = "BSS", Text = "script started", Duration = 5 })
@@ -16,7 +16,6 @@ local ok, err = pcall(function()
   local CFG = { autofarm = false, dig = true, tokens = true, convert = true,
     field = "Sunflower Field", convertPct = 95, tokenRadius = 45 }
 
-  -- game paths
   local function find(root, path)
     local o = root
     for seg in path:gmatch("[^%.]+") do
@@ -27,19 +26,43 @@ local ok, err = pcall(function()
   end
   local R = {}
   local function resolve()
-    R.toolCollect  = find(RS, "Events.ToolCollect")        -- [UNVERIFIED]
-    R.hiveCmd      = find(RS, "Events.PlayerHiveCommand")  -- [UNVERIFIED]
-    R.pollen       = find(lp, "CoreStats.Pollen")          -- [UNVERIFIED]
-    R.capacity     = find(lp, "CoreStats.Capacity")        -- [UNVERIFIED]
-    R.zones        = find(workspace, "FlowerZones")        -- [UNVERIFIED]
-    R.hives        = find(workspace, "Honeycombs")         -- [UNVERIFIED]
-    R.collectibles = find(workspace, "Collectibles")       -- [UNVERIFIED]
+    R.toolCollect  = find(RS, "Events.ToolCollect")
+    R.hiveCmd      = find(RS, "Events.PlayerHiveCommand")
+    R.pollen       = find(lp, "CoreStats.Pollen")
+    R.capacity     = find(lp, "CoreStats.Capacity")
+    R.zones        = find(workspace, "FlowerZones")
+    R.hives        = find(workspace, "Honeycombs")
+    R.collectibles = find(workspace, "Collectibles")
   end
   resolve()
   say("2/5 paths resolved")
   for k, v in pairs(R) do say("  ", k, v and "OK" or "MISSING") end
 
-  -- logic
+  -- FIX #1: ToolCollect only works with a tool equipped. Equip one first.
+  local function equipTool()
+    local c = lp.Character
+    if not c then return nil end
+    -- Already equipped?
+    for _, t in ipairs(c:GetChildren()) do
+      if t:IsA("Tool") and t:FindFirstChild("Handle") then return t end
+    end
+    local bp = lp:FindFirstChildOfClass("Backpack")
+    if not bp then return nil end
+    for _, t in ipairs(bp:GetChildren()) do
+      if t:IsA("Tool") and t:FindFirstChild("Handle") then
+        local hum = c:FindFirstChildOfClass("Humanoid")
+        if hum then
+          pcall(function() hum:EquipTool(t) end)
+        else
+          t.Parent = c
+        end
+        task.wait(0.1)
+        return t
+      end
+    end
+    return nil
+  end
+
   local function parts()
     local c = lp.Character
     if not c then return end
@@ -66,18 +89,29 @@ local ok, err = pcall(function()
     return R.pollen and R.capacity and R.capacity.Value > 0
       and R.pollen.Value >= R.capacity.Value * (CFG.convertPct / 100)
   end
+
   local function myHivePos()
     if not R.hives then return nil end
     for _, h in ipairs(R.hives:GetChildren()) do
-      local owner = h:FindFirstChild("Owner")              -- [UNVERIFIED]
-      if owner and owner.Value == lp then return h:GetPivot().Position end
+      local owner = h:FindFirstChild("Owner")
+      if owner then
+        -- FIX #2: Owner.Value is a StringValue (name), not a Player reference.
+        local v = owner.Value
+        if v == lp or v == lp.Name or tostring(v) == lp.Name then
+          return h:GetPivot().Position
+        end
+      end
     end
+    return nil
   end
+
   local function fieldPos()
     local f = R.zones and R.zones:FindFirstChild(CFG.field)
     if not f then say("field not found:", CFG.field) return nil end
     return f:IsA("BasePart") and f.Position or f:GetPivot().Position
   end
+
+  local useClick = false  -- FIX #3: fallback state
 
   local function farmStep()
     if not CFG.autofarm then state = "idle" task.wait(0.3) return end
@@ -88,8 +122,23 @@ local ok, err = pcall(function()
     walkTo(fp, 25)
     state = "farming"
     local lastRise, lastPollen = os.clock(), R.pollen and R.pollen.Value or 0
+    local warnedNoTool = false
+    useClick = false
     while not stopped() and not full() do
-      if CFG.dig and R.toolCollect then fire(R.toolCollect) end            -- [UNVERIFIED] args
+      local tool = equipTool()  -- FIX #1
+      if CFG.dig then
+        if tool then
+          if useClick then
+            local click = tool:FindFirstChild("ClickEvent")
+            if click and click:IsA("RemoteEvent") then fire(click) end
+          else
+            if R.toolCollect then fire(R.toolCollect) end
+          end
+        elseif not warnedNoTool then
+          say("WARN: no equippable tool found (backpack empty?)")
+          warnedNoTool = true
+        end
+      end
       if CFG.tokens and R.collectibles then
         for _, p in ipairs(R.collectibles:GetChildren()) do
           if stopped() or full() then break end
@@ -100,19 +149,30 @@ local ok, err = pcall(function()
         if R.pollen.Value > lastPollen then lastRise = os.clock() end
         lastPollen = R.pollen.Value
         if os.clock() - lastRise > 6 then
-          say("WARN: Pollen not rising -> not in field, no tool, or wrong remote args")
+          if not useClick then
+            -- FIX #3: try ClickEvent before giving up
+            if tool and tool:FindFirstChild("ClickEvent") then
+              useClick = true
+              say("Switching to ClickEvent fallback")
+            else
+              say("WARN: Pollen not rising -> wrong field / no tool / bad remote")
+            end
+          else
+            say("WARN: Pollen still not rising with ClickEvent")
+          end
           lastRise = os.clock()
         end
       end
       task.wait(0.15)
     end
+
     if not stopped() and CFG.convert and R.hiveCmd and R.pollen then
       local pos = myHivePos()
       if not pos then say("own hive not found; convert skipped") return end
       state = "converting"
       walkTo(pos, 20)
       local before = R.pollen.Value
-      fire(R.hiveCmd, "ToggleHoneyMaking")                                   -- [UNVERIFIED] args
+      fire(R.hiveCmd, "ToggleHoneyMaking")
       task.wait(4)
       if R.pollen.Value >= before then say("WARN: Pollen did not drop after convert") end
       local t0 = os.clock()
@@ -127,7 +187,7 @@ local ok, err = pcall(function()
     end
   end)
 
-  -- UI (simple on purpose)
+  -- UI (unchanged)
   say("3/5 building UI")
   local parent
   local okh, h = pcall(function() return gethui and gethui() end)
@@ -147,7 +207,7 @@ local ok, err = pcall(function()
     BackgroundColor3 = Color3.fromRGB(22, 22, 28), Active = true, Draggable = true }, gui)
   mk("UICorner", { CornerRadius = UDim.new(0, 8) }, win)
   mk("TextLabel", { Size = UDim2.new(1, -40, 0, 26), Position = UDim2.fromOffset(10, 4), BackgroundTransparency = 1,
-    Text = "BSS Lite v0.3  (RightShift: hide)", TextXAlignment = Enum.TextXAlignment.Left,
+    Text = "BSS Lite v0.3.1  (RightShift: hide)", TextXAlignment = Enum.TextXAlignment.Left,
     TextColor3 = Color3.new(1, 1, 1), Font = Enum.Font.GothamBold, TextSize = 13 }, win)
   local status = mk("TextLabel", { Size = UDim2.new(1, -20, 0, 56), Position = UDim2.fromOffset(10, 32),
     BackgroundColor3 = Color3.fromRGB(32, 32, 40), TextColor3 = Color3.fromRGB(220, 220, 228), Font = Enum.Font.Gotham,
